@@ -1,4 +1,4 @@
-# cinebridge — plataforma observável e auto-adaptativa (Atividades ATVIV e ATVV)
+# cinebridge — plataforma observável e auto-adaptativa (ATVV)
 
 Plataforma **cinebridge** containerizada, instrumentada e com evolução autônoma: 5 microsserviços Node.js/TypeScript, mensageria com **RabbitMQ**,
 um **PostgreSQL por serviço** e uma rede interna `cinebridge-net`, orquestrados com **Docker Compose**.
@@ -11,7 +11,7 @@ linha LF são garantidos por `.gitattributes`.
 
 ## ATVV — observabilidade e evolução autônoma
 
-### Como subir (Windows 10+ com Docker Desktop/WSL 2, Ubuntu 24.04.03+ e derivadas)
+### Como subir (Windows 10+,Ubuntu 24+)
 
 **1. Uma única vez por máquina**, instale o driver de logging do Loki (o mesmo comando vale no PowerShell e no bash):
 
@@ -63,7 +63,7 @@ pela equipe sugerida e convites aceitos por recomendação.
 
 ### Etapa 4 — `cinebridge-governanca`
 
-A cada 15 s consulta o Prometheus, aplica `services/governanca/src/regras.ts` e publica a configuração na exchange
+A cada 15s consulta o Prometheus, aplica `services/governanca/src/regras.ts` e publica a configuração na exchange
 `cinebridge.governanca` (uma fila por instância, para que réplicas também recebam).
 
 | Ação | Regra padrão | Efeito |
