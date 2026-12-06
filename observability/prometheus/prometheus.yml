@@ -1,0 +1,36 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+# dns_sd_configs: um nome de serviço resolve para o container original E para as réplicas.
+scrape_configs:
+  - job_name: cinebridge-api
+    dns_sd_configs: [{ names: [cinebridge-api], type: A, port: 3000, refresh_interval: 10s }]
+    relabel_configs: [{ target_label: servico, replacement: cinebridge-api }]
+  - job_name: cinebridge-profissionais
+    dns_sd_configs: [{ names: [cinebridge-profissionais], type: A, port: 3001, refresh_interval: 10s }]
+    relabel_configs: [{ target_label: servico, replacement: cinebridge-profissionais }]
+  - job_name: cinebridge-projetos
+    dns_sd_configs: [{ names: [cinebridge-projetos], type: A, port: 3002, refresh_interval: 10s }]
+    relabel_configs: [{ target_label: servico, replacement: cinebridge-projetos }]
+  - job_name: cinebridge-notificacoes
+    dns_sd_configs: [{ names: [cinebridge-notificacoes], type: A, port: 3003, refresh_interval: 10s }]
+    relabel_configs: [{ target_label: servico, replacement: cinebridge-notificacoes }]
+  - job_name: cinebridge-governanca
+    honor_labels: true # preserva o rótulo "servico" das métricas de containers, réplicas e ações
+    static_configs: [{ targets: ["cinebridge-governanca:3004"], labels: { servico: cinebridge-governanca } }]
+
+  # Exporter oficial do RabbitMQ (plugin rabbitmq_prometheus, já ativo na imagem), com métricas por fila.
+  - job_name: rabbitmq
+    metrics_path: /metrics/per-object
+    static_configs: [{ targets: ["cinebridge-mq:15692"] }]
+
+  - job_name: prometheus
+    static_configs: [{ targets: ["localhost:9090"] }]
+  - job_name: loki
+    static_configs: [{ targets: ["loki:3100"] }]
+  - job_name: jaeger
+    static_configs: [{ targets: ["jaeger:14269"] }]

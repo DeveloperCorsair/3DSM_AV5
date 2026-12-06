@@ -1,0 +1,485 @@
+# =================================================================================================
+# cinebridge — plataforma containerizada, observável e auto-adaptativa (ATVIV + ATVV)
+#
+#   Uma única vez:   docker plugin install grafana/loki-docker-driver:3.7.0-amd64 --alias loki --grant-all-permissions
+#   Subir tudo:      docker compose up -d --build
+#   Teste completo:  docker compose --profile test run --rm smoke-test
+#   Gerar carga:     docker compose --profile test run --rm carga
+#   Derrubar:        docker compose down            (acrescente -v para apagar os dados)
+#
+# Os valores ${VAR:-padrao} podem ser alterados em um arquivo ".env" na raiz (veja .env.example).
+# =================================================================================================
+
+# Logs: o driver de logging do Docker envia a saída padrão (JSON) ao Loki. Ele roda no host do Docker,
+# por isso usa 127.0.0.1. "non-blocking" impede que uma falha do Loki trave os serviços.
+x-loki: &loki-opcoes
+  loki-url: "http://127.0.0.1:${LOKI_PORT:-3100}/loki/api/v1/push"
+  mode: non-blocking
+  max-buffer-size: 4m
+  loki-retries: "2"
+  loki-max-backoff: 800ms
+  loki-timeout: 1s
+  keep-file: "true"
+  max-size: 10m # rotação do arquivo local de log
+  max-file: "3"
+
+services:
+  # -----------------------------------------------------------------------------------------------
+  # Mensageria
+  # -----------------------------------------------------------------------------------------------
+  cinebridge-mq:
+    image: rabbitmq:3-management-alpine
+    container_name: cinebridge-mq
+    hostname: cinebridge-mq # o RabbitMQ guarda seus dados por hostname; fixo para persistir entre recriações
+    restart: unless-stopped
+    env_file: ./env/rabbitmq.env
+    ports:
+      - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672" # AMQP
+      - "127.0.0.1:${RABBITMQ_MGMT_PORT:-15672}:15672" # interface de gerenciamento: http://localhost:15672
+    volumes:
+      - cinebridge-mq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+      start_period: 40s
+    networks:
+      - cinebridge-net
+
+  # -----------------------------------------------------------------------------------------------
+  # Bancos de dados (um PostgreSQL por microsserviço)
+  # -----------------------------------------------------------------------------------------------
+  api-db:
+    image: postgres:15-alpine
+    container_name: api-db
+    restart: unless-stopped
+    env_file: ./env/api-db.env
+    ports:
+      - "127.0.0.1:${API_DB_PORT:-5441}:5432"
+    volumes:
+      - api-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    networks:
+      - cinebridge-net
+
+  profissionais-db:
+    image: postgres:15-alpine
+    container_name: profissionais-db
+    restart: unless-stopped
+    env_file: ./env/profissionais-db.env
+    ports:
+      - "127.0.0.1:${PROFISSIONAIS_DB_PORT:-5442}:5432"
+    volumes:
+      - profissionais-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    networks:
+      - cinebridge-net
+
+  projetos-db:
+    image: postgres:15-alpine
+    container_name: projetos-db
+    restart: unless-stopped
+    env_file: ./env/projetos-db.env
+    ports:
+      - "127.0.0.1:${PROJETOS_DB_PORT:-5443}:5432"
+    volumes:
+      - projetos-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    networks:
+      - cinebridge-net
+
+  notificacoes-db:
+    image: postgres:15-alpine
+    container_name: notificacoes-db
+    restart: unless-stopped
+    env_file: ./env/notificacoes-db.env
+    ports:
+      - "127.0.0.1:${NOTIFICACOES_DB_PORT:-5444}:5432"
+    volumes:
+      - notificacoes-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    networks:
+      - cinebridge-net
+
+  # -----------------------------------------------------------------------------------------------
+  # Microsserviços
+  # -----------------------------------------------------------------------------------------------
+  cinebridge-profissionais:
+    build:
+      context: ./services/profissionais
+    image: cinebridge/profissionais:2.0.0
+    container_name: cinebridge-profissionais
+    logging:
+      driver: loki
+      options:
+        <<: *loki-opcoes
+        loki-external-labels: "servico=cinebridge-profissionais"
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    restart: unless-stopped
+    env_file: ./env/profissionais.env
+    ports:
+      - "127.0.0.1:${PROFISSIONAIS_PORT:-3001}:3001"
+    depends_on:
+      loki:
+        condition: service_started
+      profissionais-db:
+        condition: service_healthy
+      cinebridge-mq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - cinebridge-net
+
+  cinebridge-projetos:
+    build:
+      context: ./services/projetos
+    image: cinebridge/projetos:2.0.0
+    container_name: cinebridge-projetos
+    logging:
+      driver: loki
+      options:
+        <<: *loki-opcoes
+        loki-external-labels: "servico=cinebridge-projetos"
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      TAXA_PLATAFORMA: ${TAXA_PLATAFORMA:-0.1}
+    restart: unless-stopped
+    env_file: ./env/projetos.env
+    ports:
+      - "127.0.0.1:${PROJETOS_PORT:-3002}:3002"
+    depends_on:
+      loki:
+        condition: service_started
+      projetos-db:
+        condition: service_healthy
+      cinebridge-mq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3002/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - cinebridge-net
+
+  cinebridge-notificacoes:
+    build:
+      context: ./services/notificacoes
+    image: cinebridge/notificacoes:2.0.0
+    container_name: cinebridge-notificacoes
+    logging:
+      driver: loki
+      options:
+        <<: *loki-opcoes
+        loki-external-labels: "servico=cinebridge-notificacoes"
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      FALHA_ENTREGA_PERCENTUAL: ${FALHA_ENTREGA_PERCENTUAL:-0}
+    restart: unless-stopped
+    env_file: ./env/notificacoes.env
+    ports:
+      - "127.0.0.1:${NOTIFICACOES_PORT:-3003}:3003"
+    depends_on:
+      loki:
+        condition: service_started
+      notificacoes-db:
+        condition: service_healthy
+      cinebridge-mq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3003/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - cinebridge-net
+
+  # Ponto de entrada da plataforma (endpoints REST). Sobe depois dos serviços que consulta.
+  cinebridge-api:
+    build:
+      context: ./services/api
+    image: cinebridge/api:2.0.0
+    container_name: cinebridge-api
+    logging:
+      driver: loki
+      options:
+        <<: *loki-opcoes
+        loki-external-labels: "servico=cinebridge-api"
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      SIMULACAO_HABILITADA: ${SIMULACAO_HABILITADA:-false}
+      RECOMENDADOR_ATRASO_MS: ${RECOMENDADOR_ATRASO_MS:-0}
+    restart: unless-stopped
+    env_file: ./env/api.env
+    depends_on:
+      loki:
+        condition: service_started
+      api-db:
+        condition: service_healthy
+      cinebridge-mq:
+        condition: service_healthy
+      cinebridge-profissionais:
+        condition: service_healthy
+      cinebridge-projetos:
+        condition: service_healthy
+      cinebridge-notificacoes:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - cinebridge-net
+
+  # Porta de entrada: balanceia entre o cinebridge-api e as réplicas criadas pela governança.
+  gateway:
+    image: nginx:1.27-alpine
+    container_name: cinebridge-gateway
+    restart: unless-stopped
+    ports:
+      - "${API_PORT:-3000}:3000"
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      cinebridge-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/gateway-health"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+    networks:
+      - cinebridge-net
+
+  # -----------------------------------------------------------------------------------------------
+  # Governança: consulta o Prometheus, aplica as regras e publica ordens no RabbitMQ.
+  # O socket do Docker permite criar/remover réplicas (equivale a acesso administrativo ao Docker).
+  # -----------------------------------------------------------------------------------------------
+  cinebridge-governanca:
+    build:
+      context: ./services/governanca
+    image: cinebridge/governanca:2.0.0
+    container_name: cinebridge-governanca
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging:
+      driver: loki
+      options:
+        <<: *loki-opcoes
+        loki-external-labels: "servico=cinebridge-governanca"
+    env_file: ./env/governanca.env
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      GOV_INTERVALO_S: ${GOV_INTERVALO_S:-15}
+      GOV_LATENCIA_LIMITE_MS: ${GOV_LATENCIA_LIMITE_MS:-2000}
+      GOV_LATENCIA_JANELA_S: ${GOV_LATENCIA_JANELA_S:-300}
+      GOV_RETORNO_ESTRATEGIA_S: ${GOV_RETORNO_ESTRATEGIA_S:-900}
+      GOV_CACHE_HIT_MIN_PCT: ${GOV_CACHE_HIT_MIN_PCT:-30}
+      GOV_CACHE_HIT_MAX_PCT: ${GOV_CACHE_HIT_MAX_PCT:-80}
+      GOV_CACHE_ESPERA_S: ${GOV_CACHE_ESPERA_S:-300}
+      GOV_CPU_ALTA_PCT: ${GOV_CPU_ALTA_PCT:-70}
+      GOV_CPU_BAIXA_PCT: ${GOV_CPU_BAIXA_PCT:-30}
+      GOV_CPU_JANELA_ALTA_S: ${GOV_CPU_JANELA_ALTA_S:-600}
+      GOV_CPU_JANELA_BAIXA_S: ${GOV_CPU_JANELA_BAIXA_S:-300}
+      GOV_REPLICAS_EXTRAS_MAX: ${GOV_REPLICAS_EXTRAS_MAX:-3}
+      GOV_VOLUME_LIMITE_MB: ${GOV_VOLUME_LIMITE_MB:-1024}
+      GOV_CRESCIMENTO_LIMITE_MB_H: ${GOV_CRESCIMENTO_LIMITE_MB_H:-500}
+      GOV_CRESCIMENTO_JANELA_S: ${GOV_CRESCIMENTO_JANELA_S:-300}
+    ports:
+      - "127.0.0.1:${GOVERNANCA_PORT:-3004}:3004"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - governanca-data:/dados/governanca
+      - loki-data:/dados/loki:ro
+      - jaeger-data:/dados/jaeger:ro
+    depends_on:
+      cinebridge-mq:
+        condition: service_healthy
+      cinebridge-api:
+        condition: service_healthy
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3004/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - cinebridge-net
+
+  # -----------------------------------------------------------------------------------------------
+  # Stack de observabilidade
+  # -----------------------------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=2GB
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./observability/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+    networks:
+      - cinebridge-net
+
+  loki:
+    image: grafana/loki:3.2.1
+    container_name: loki
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/loki.yml"]
+    ports:
+      - "127.0.0.1:${LOKI_PORT:-3100}:3100"
+    volumes:
+      - ./observability/loki:/etc/loki:ro
+      - loki-data:/loki
+    networks:
+      - cinebridge-net
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    container_name: jaeger
+    restart: unless-stopped
+    user: root # necessário para gravar no volume do badger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+      SPAN_STORAGE_TYPE: badger
+      BADGER_EPHEMERAL: "false"
+      BADGER_DIRECTORY_KEY: /badger/key
+      BADGER_DIRECTORY_VALUE: /badger/data
+      BADGER_SPAN_STORE_TTL: ${TRACES_TTL:-72h} # traces expirados são compactados pelo badger
+    ports:
+      - "127.0.0.1:${JAEGER_PORT:-16686}:16686"
+    volumes:
+      - jaeger-data:/badger
+    networks:
+      - cinebridge-net
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards-cinebridge/saude-operacional.json
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3030}:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards-cinebridge:ro
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks:
+      - cinebridge-net
+
+  # -----------------------------------------------------------------------------------------------
+  # Teste de ponta a ponta (não sobe com "up"; só com o profile "test")
+  #   docker compose --profile test run --rm smoke-test
+  # Roda dentro da rede cinebridge-net, então não depende de Node instalado na sua máquina.
+  # -----------------------------------------------------------------------------------------------
+  smoke-test:
+    image: node:18-alpine
+    profiles: ["test"]
+    working_dir: /scripts
+    volumes:
+      - ./scripts:/scripts:ro
+    command: ["node", "smoke-test.js"]
+    environment:
+      API_URL: http://cinebridge-api:3000
+      PROFISSIONAIS_URL: http://cinebridge-profissionais:3001
+      PROJETOS_URL: http://cinebridge-projetos:3002
+      NOTIFICACOES_URL: http://cinebridge-notificacoes:3003
+      RABBITMQ_API_URL: http://cinebridge-mq:15672
+    depends_on:
+      cinebridge-api:
+        condition: service_healthy
+    networks:
+      - cinebridge-net
+
+  carga:
+    image: node:18-alpine
+    profiles: ["test"]
+    working_dir: /scripts
+    volumes:
+      - ./scripts:/scripts:ro
+    command: ["node", "carga.js"]
+    environment:
+      API_URL: http://gateway:3000
+      API_DIRETA_URL: http://cinebridge-api:3000
+      DURACAO_S: ${DURACAO_S:-300}
+      CONCORRENCIA: ${CONCORRENCIA:-4}
+      PAUSA_MS: ${PAUSA_MS:-300}
+      VARIAR: ${VARIAR:-0.2}
+      ATRASO_MS: ${ATRASO_MS:-0}
+    depends_on:
+      gateway:
+        condition: service_healthy
+    networks:
+      - cinebridge-net
+
+# Rede bridge própria: os containers se enxergam pelo nome do serviço (cinebridge-mq, api-db, ...).
+networks:
+  cinebridge-net:
+    name: cinebridge-net
+    driver: bridge
+
+volumes:
+  cinebridge-mq-data:
+  api-db-data:
+  profissionais-db-data:
+  projetos-db-data:
+  notificacoes-db-data:
+  prometheus-data:
+  loki-data:
+  jaeger-data:
+  grafana-data:
+  governanca-data:

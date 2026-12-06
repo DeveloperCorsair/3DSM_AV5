@@ -1,0 +1,39 @@
+groups:
+  - name: cinebridge-slo
+    rules:
+      - alert: ServicoIndisponivel
+        expr: up{job=~"cinebridge-.*|rabbitmq"} == 0
+        for: 1m
+        labels: { severidade: critico }
+        annotations: { resumo: "{{ $labels.job }} não responde à coleta" }
+      - alert: LatenciaAlta
+        expr: histogram_quantile(0.99, sum by (le, servico) (rate(rabbitmq_operation_duration_seconds_bucket[5m]))) > 2
+        for: 2m
+        labels: { severidade: alerta }
+        annotations: { resumo: "p99 acima de 2s em {{ $labels.servico }}" }
+      - alert: RecomendacaoLenta
+        expr: histogram_quantile(0.95, sum by (le) (rate(cinebridge_recomendacao_duracao_segundos_bucket{estrategia="ponderada"}[1m]))) > 2
+        for: 1m
+        labels: { severidade: alerta }
+        annotations: { resumo: "Recomendador principal acima de 2s (p95)" }
+      - alert: TaxaDeErrosAlta
+        expr: |
+          (sum by (servico) (rate(rabbitmq_operations_total{resultado="erro"}[5m])) or sum by (servico) (rate(http_requests_total{status=~"5.."}[5m])))
+          / (sum by (servico) (rate(rabbitmq_operations_total[5m])) or sum by (servico) (rate(http_requests_total[5m]))) > 0.05
+        for: 2m
+        labels: { severidade: critico }
+        annotations: { resumo: "Mais de 5% de erros em {{ $labels.servico }}" }
+      - alert: CPUAlta
+        expr: cinebridge_container_cpu_percent > 70
+        for: 2m
+        labels: { severidade: alerta }
+        annotations: { resumo: "CPU acima de 70% em {{ $labels.container }}" }
+      - alert: FilaAcumulada
+        expr: sum by (queue) (rabbitmq_queue_messages_ready{queue!~".*[.]dlq"}) > 100
+        for: 2m
+        labels: { severidade: alerta }
+        annotations: { resumo: "Fila {{ $labels.queue }} acumulando mensagens" }
+      - alert: MensagensNaDLQ
+        expr: sum by (queue) (rabbitmq_queue_messages_ready{queue=~".*[.]dlq"}) > 0
+        labels: { severidade: critico }
+        annotations: { resumo: "Há mensagens com falha em {{ $labels.queue }}" }
